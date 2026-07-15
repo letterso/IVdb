@@ -73,89 +73,87 @@ IVDB沿用IVOX方案，一样采用**稀疏结构+LRU**，主要是将哈希表�
 - LRU实现
 
   LRU处理在root_grid层级，因为在inner_grid和leaf_grid层级使用了不同的数据结构，若在leaf_grid这个层级进行滑动删除，代码设计较为复杂，同时耗时较大，因此这里的`capacity_`为root_key最大数量，一个root_grid大小为`resolution*2^(inner_bits+leaf_bits)`。
-  
+
   ```cpp
     std::list<Bonxai::CoordT> lru_cache_;
     std::unordered_map<Bonxai::CoordT, std::list<Bonxai::CoordT>::iterator> lru_map_;
   ```
 
+## GetClosestPoint改进
+
+LIO中的点面匹配固定查找少量最近邻，一般`K`为3到5。原版实现中，`K`由`GetClosestPoint`的运行时参数传入：iVdb会把搜索范围内的全部点加入`std::vector`，iVox会在每个voxel内追加候选并执行`std::nth_element`，最后再对合并结果裁剪。该路径的候选数量随voxel数量和点密度增长，会产生堆分配、扩容和重复的候选重排。
+
+### 固定容量Top-K
+
+iVdb和iVox现在使用编译期容量为`K`的`std::array`保存候选。缓冲区同时记录当前最远候选的位置：
+
+1. 缓冲区未满时直接插入，并更新最远候选索引。
+2. 缓冲区已满时，距离不小于当前最远候选的点直接丢弃。
+3. 更近的点替换当前最远候选，并在固定的`K`个元素中重新查找最远项。
+4. 搜索结束后只排序保留的候选，结果按距离升序输出。
+
+查询仍需计算搜索范围内各候选点的距离，但额外内存由随候选数量增长改为`O(K)`，不再创建全量候选数组。替换候选的最坏开销为`O(K)`，最终排序为`O(K log K)`；一般LIO中的`K`都较小，因此这两部分是很小的固定开销。
+
+### 模板和接口
+
+最近邻数量通过类模板参数指定，默认值均为5：
+
+```cpp
+using VdbMap = IVdb<pcl::PointXYZ, 5>;
+using VoxMap = faster_lio::IVox<3, faster_lio::IVoxNodeType::DEFAULT,
+                                pcl::PointXYZ, 5>;
+
+VdbMap vdb(VdbMap::Options{});
+VoxMap ivox(VoxMap::Options{});
+VdbMap::PointVector vdb_neighbors;
+VoxMap::PointVector vox_neighbors;
+vdb.GetClosestPoint(query, vdb_neighbors);
+ivox.GetClosestPoint(query, vox_neighbors);
+ivox.GetClosestPoint(query, vox_neighbors, max_range);
+```
+
+`GetClosestPoint`不再接受运行时`max_num`。iVox仍可通过最后一个函数参数配置`max_range`；iVdb的搜索范围由Nearby类型和voxel分辨率确定。`K=0`会触发编译期断言，修改`K`需要重新编译对应模板实例，并使每次查询的栈空间按`O(K)`增长，因此该接口适合LIO使用的小规模固定K。
+
 ## 性能测试
 
-测试程序 `vox_comparison` ，主要对比了两种不同的体素（Voxel）地图数据结构在处理三维点云数据时的性能，对比的重点在于点云的**插入时间**和**最近邻搜索效率**。
+测试程序 `vox_comparison` 使用确定性的合成LIO场景，对比两种体素地图的插入和最近邻搜索性能。测试条件参考实际LIO配置和调用方式：
 
-> 因为点云为随机生成，每次测试结果都有点不一样
+- 地图由地面、墙面和立柱表面组成，以`0.5 m`间隔采样并累计2次带噪声观测，共61354个输入点。
+- iVox使用`1.0 m`分辨率，平均7.94、最大19点/voxel；iVox和iVdb均使用Nearby26和`K=5`。
+- 每帧包含6000个30米范围内的表面查询点和2%外点，模拟3次IEKF迭代，共18000次查询，命中率约98%。
+- 查询使用`std::execution::par_unseq`，预热2次并交替执行iVox/iVdb各10次，报告中位数、均值、范围和变异系数。
 
-### x86平台
-
-测试环境：Ubuntu 22.04，ivox使用线性模式+NEARBY18，ivdb使用线性模式+NEARBY26
+使用带调试符号的Release构建运行：
 
 ```bash
-Performance comparison between iVox and Sparse Voxel Grid
-Generated mapping point cloud with obstacles with dimensions: 100 x 100 x 100 (total: 299648 points)
-Actual resolution: 0.5 x 0.5 x 0.5
-Generating 1000 query points...
-
---- Testing iVox ---
-iVox insertion time: 730 ms for 299648 points
-iVox number of valid grids: 299648
-iVox nearest neighbor search time: 16 ms for 1000 queries
-iVox found closest points for: 14 / 1000 queries
-
---- Testing Sparse Voxel Grid ---
-iVdb insertion time: 229 ms for 299648 points
-Sparse number of Pointcloud: 299648
-iVdb nearest neighbor search time: 1 ms for 1000 queries
-iVdb found closest points for: 14 / 1000 queries
-
---- Summary ---
-Insertion Performance:
-  iVox: 730 ms
-  iVdb: 229 ms
-
-Nearest Neighbor Search Performance:
-  iVox: 16 ms
-  iVdb: 1 ms
-
-Efficiency Comparison:
-  Insertion: iVdb is 3.18777x faster
-  NN Search: iVdb is 16x faster
+cmake -S . -B build/release -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build/release -j
+./build/release/vox_comparison
 ```
 
 ### ARM平台
 
-测试环境：jetson-orin-nx-16g，Ubuntu 22.04，ivox使用线性模式+NEARBY18，ivdb使用线性模式+NEARBY26
+测试环境：Jetson Orin NX 16GB，GCC 9.4，MAXN，`-O2 -g -DNDEBUG`，ivox和ivdb都使用线线性模式+NEARBY26模式。
 
-```bash
-Performance comparison between iVox and Sparse Voxel Grid
-Generated mapping point cloud with obstacles with dimensions: 100 x 100 x 100 (total: 299648 points)
-Actual resolution: 0.5 x 0.5 x 0.5
-Generating 1000 query points...
+一次完整进程内采样结果如下：
 
---- Testing iVox ---
-iVox insertion time: 1119 ms for 299648 points
-iVox number of valid grids: 299648
-iVox nearest neighbor search time: 26 ms for 1000 queries
-iVox found closest points for: 13 / 1000 queries
+| 实现 | 插入耗时 | 最近邻中位数/帧 | 每次IEKF迭代 | 命中率 |
+| --- | ---: | ---: | ---: | ---: |
+| iVox固定Top-K | 7.413 ms | 7.322 ms | 2.441 ms | 98.0% |
+| iVdb固定Top-K | 5.753 ms | 3.558 ms | 1.186 ms | 98.0% |
 
---- Testing Sparse Voxel Grid ---
-iVdb insertion time: 329 ms for 299648 points
-Sparse number of Pointcloud: 299648
-iVdb nearest neighbor search time: 2 ms for 1000 queries
-iVdb found closest points for: 13 / 1000 queries
+### GetClosestPoint优化前后对比
 
---- Summary ---
-Insertion Performance:
-  iVox: 1119 ms
-  iVdb: 329 ms
+前后对比使用相同的地图、查询、并行模型和`-O2 -g -DNDEBUG -fno-omit-frame-pointer`编译参数。每次只替换一个数据结构的`GetClosestPoint`实现，另一个数据结构保持当前版本；优化前后交替运行5组独立进程，每个进程预热2次并在内部计时10次。下表取5个“进程内中位数”的中位数：
 
-Nearest Neighbor Search Performance:
-  iVox: 26 ms
-  iVdb: 2 ms
+| 实现 | 优化前 | 固定Top-K | 加速比 | 耗时下降 | 命中率 | 平均邻居数 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| iVox | 12.266 ms/帧 | 7.405 ms/帧 | 1.66x | 39.6% | 98.0% | 4.9 |
+| iVdb | 4.697 ms/帧 | 3.814 ms/帧 | 1.23x | 18.8% | 98.0% | 4.9 |
 
-Efficiency Comparison:
-  Insertion: iVdb is 3.40122x faster
-  NN Search: iVdb is 13x faster
-```
+iVox优化前的5组进程中位数为`13.679, 11.959, 12.327, 12.266, 11.507 ms`，固定Top-K为`7.821, 7.359, 7.313, 7.781, 7.405 ms`，各进程内部CV范围分别为`3.190%–7.351%`和`5.260%–9.296%`。iVdb优化前为`4.714, 4.697, 4.691, 4.658, 4.889 ms`，固定Top-K为`3.597, 3.896, 3.877, 3.719, 3.814 ms`，CV范围分别为`4.973%–11.234%`和`2.939%–9.871%`。
+
+iVox前后的checksum均为`36904.493`，iVdb前后的checksum均为`37058.260`。固定Top-K没有改变该负载下的返回数量和结果校验值，收益来自减少查询热路径中的候选容器分配和重排。iVdb原有候选集合已经受每voxel最多20点限制，因此相对收益小于iVox。
 
 ### faster-lio
 
