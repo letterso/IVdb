@@ -1,10 +1,10 @@
 # IVdb
 
-IVdb参考[rko_lio](https://github.com/PRBonn/rko_lio)的sparse_voxel_grid，基于[Bonxai](https://github.com/facontidavide/Bonxai)构建，接口和ivox一致，可以直接替换在faster-lio/fast-lio2中使用，可参考[faster-lio-vdb](https://github.com/letterso/faster-lio-vdb)。
+IVdb is inspired by the `sparse_voxel_grid` in [rko_lio](https://github.com/PRBonn/rko_lio) and built on [Bonxai](https://github.com/facontidavide/Bonxai). Its interface is compatible with iVox, so it can serve as a drop-in replacement in Faster-LIO and FAST-LIO2. See [faster-lio-vdb](https://github.com/letterso/faster-lio-vdb) for an integration example.
 
-IVdb使用 `bonxai` 库（vdb）作为数据结构底层，实现了动态增加、删减点云和最近邻点的获取，详细说明可参考[ivdb](./doc/VDB.md)。
+IVdb uses the `bonxai` library as its underlying voxel database. It supports dynamically adding and removing point clouds as well as nearest-neighbor queries. See the [IVdb documentation](./doc/VDB.md) for details.
 
-## 环境
+## Requirements
 
 - ubuntu 22.04
 - C++17
@@ -12,24 +12,24 @@ IVdb使用 `bonxai` 库（vdb）作为数据结构底层，实现了动态增加
 - Eigen
 - Point Cloud Library (PCL)
 
-## 使用
+## Usage
 
-### 编译安装
+### Build
 
 ```bash
 cmake -S . -B build
 cmake --build build -j
 ```
 
-### 静态检查
+### Static Analysis
 
 ```bash
-cmake --build build --target run_cppcheck               # 执行静态检查
-cmake --build build --target generate_cppcheck_htm      # 生成 HTML 报告
-cmake --build build --target all_cppcheck_reports       # 一次性生成全部报告
+cmake --build build --target run_cppcheck               # Run static analysis
+cmake --build build --target generate_cppcheck_htm      # Generate the HTML report
+cmake --build build --target all_cppcheck_reports       # Generate all reports
 ```
 
-报告输出路径：
+Reports are written to:
 
 - `build/cppcheck_report.xml`
 - `build/cppcheck_report.html`
