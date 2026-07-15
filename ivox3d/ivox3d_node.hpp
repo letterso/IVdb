@@ -1,5 +1,6 @@
 #include <pcl/common/centroid.h>
 #include <algorithm>
+#include <cstddef>
 #include <cmath>
 #include <list>
 #include <vector>
@@ -54,8 +55,8 @@ class IVoxNode {
 
     inline PointT GetPoint(const std::size_t idx) const;
 
-    int KNNPointByCondition(std::vector<DistPoint>& dis_points, const PointT& point, const int& K,
-                            const double& max_range);
+    template <std::size_t K, typename CandidateBuffer>
+    void KNNPointByCondition(CandidateBuffer& candidates, const PointT& point, double max_range);
 
    private:
     std::vector<PointT> points_;
@@ -84,8 +85,8 @@ class IVoxNodePhc {
 
     bool NNPoint(const PointT& cur_pt, DistPoint& dist_point) const;
 
-    int KNNPointByCondition(std::vector<DistPoint>& dis_points, const PointT& cur_pt, const int& K = 5,
-                            const double& max_range = 5.0);
+    template <std::size_t K, typename CandidateBuffer>
+    void KNNPointByCondition(CandidateBuffer& candidates, const PointT& cur_pt, double max_range);
 
    private:
     uint32_t CalculatePhcIndex(const PointT& pt) const;
@@ -138,70 +139,15 @@ PointT IVoxNode<PointT, dim>::GetPoint(const std::size_t idx) const {
 }
 
 template <typename PointT, int dim>
-int IVoxNode<PointT, dim>::KNNPointByCondition(std::vector<DistPoint>& dis_points, const PointT& point, const int& K,
-                                               const double& max_range) {
-    std::size_t old_size = dis_points.size();
-// #define INNER_TIMER
-#ifdef INNER_TIMER
-    static std::unordered_map<std::string, std::vector<int64_t>> stats;
-    if (stats.empty()) {
-        stats["dis"] = std::vector<int64_t>();
-        stats["put"] = std::vector<int64_t>();
-        stats["nth"] = std::vector<int64_t>();
-    }
-#endif
-
-    for (const auto& pt : points_) {
-#ifdef INNER_TIMER
-        auto t0 = std::chrono::high_resolution_clock::now();
-#endif
-        double d = distance2(pt, point);
-#ifdef INNER_TIMER
-        auto t1 = std::chrono::high_resolution_clock::now();
-#endif
-        if (d < max_range * max_range) {
-            dis_points.template emplace_back(DistPoint(d, this, &pt - points_.data()));
-        }
-#ifdef INNER_TIMER
-        auto t2 = std::chrono::high_resolution_clock::now();
-
-        auto dis = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
-        stats["dis"].emplace_back(dis);
-        auto put = std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count();
-        stats["put"].emplace_back(put);
-#endif
-    }
-
-#ifdef INNER_TIMER
-    auto t1 = std::chrono::high_resolution_clock::now();
-#endif
-    // sort by distance
-    if (old_size + K >= dis_points.size()) {
-    } else {
-        std::nth_element(dis_points.begin() + old_size, dis_points.begin() + old_size + K - 1, dis_points.end());
-        dis_points.resize(old_size + K);
-    }
-
-#ifdef INNER_TIMER
-    auto t2 = std::chrono::high_resolution_clock::now();
-    auto nth = std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count();
-    stats["nth"].emplace_back(nth);
-
-    constexpr int STAT_PERIOD = 100000;
-    if (!stats["nth"].empty() && stats["nth"].size() % STAT_PERIOD == 0) {
-        for (auto& it : stats) {
-            const std::string& key = it.first;
-            std::vector<int64_t>& stat = it.second;
-            int64_t sum_ = std::accumulate(stat.begin(), stat.end(), 0);
-            int64_t num_ = stat.size();
-            stat.clear();
-            std::cout << "inner_" << key << "(ns): sum=" << sum_ << " num=" << num_ << " ave=" << 1.0 * sum_ / num_
-                      << " ave*n=" << 1.0 * sum_ / STAT_PERIOD << std::endl;
+template <std::size_t K, typename CandidateBuffer>
+void IVoxNode<PointT, dim>::KNNPointByCondition(CandidateBuffer& candidates, const PointT& point, double max_range) {
+    const double max_range_sq = max_range * max_range;
+    for (std::size_t index = 0; index < points_.size(); ++index) {
+        const double distance_sq = distance2(points_[index], point);
+        if (distance_sq < max_range_sq) {
+            candidates.Insert(DistPoint(distance_sq, this, static_cast<int>(index)));
         }
     }
-#endif
-
-    return dis_points.size();
 }
 
 template <typename PointT, int dim>
@@ -326,82 +272,63 @@ bool IVoxNodePhc<PointT, dim>::NNPoint(const PointT& cur_pt, DistPoint& dist_poi
 }
 
 template <typename PointT, int dim>
-int IVoxNodePhc<PointT, dim>::KNNPointByCondition(std::vector<DistPoint>& dis_points, const PointT& cur_pt,
-                                                  const int& K, const double& max_range) {
+template <std::size_t K, typename CandidateBuffer>
+void IVoxNodePhc<PointT, dim>::KNNPointByCondition(CandidateBuffer& candidates, const PointT& cur_pt,
+                                                   double max_range) {
     uint32_t cur_idx = CalculatePhcIndex(cur_pt);
     PhcCube cube{cur_idx, cur_pt};
     auto it = std::lower_bound(phc_cubes_.begin(), phc_cubes_.end(), cube,
                                [](const PhcCube& a, const PhcCube& b) { return a.idx < b.idx; });
 
-    const int max_search_cube_side_length = std::pow(2, std::ceil(std::log2(max_range * phc_side_length_inv_)));
-    const int max_search_idx_th =
-        8 * max_search_cube_side_length * max_search_cube_side_length * max_search_cube_side_length;
-
-    auto create_dist_point = [&cur_pt, this](typename std::vector<PhcCube>::const_iterator forward_it) {
-        double d = distance2(forward_it->GetPoint(), cur_pt);
-        return DistPoint(d, this, forward_it - phc_cubes_.begin());
+    const double search_side_length =
+        std::pow(2.0, std::ceil(std::log2(std::max(1.0, max_range * phc_side_length_inv_))));
+    const double max_search_idx_diff = 8.0 * search_side_length * search_side_length * search_side_length;
+    const auto index_difference = [](uint32_t lhs, uint32_t rhs) {
+        return lhs < rhs ? static_cast<double>(rhs - lhs) : static_cast<double>(lhs - rhs);
     };
 
-    typename std::vector<PhcCube>::const_iterator forward_it(it);
-    typename std::vector<PhcCube>::const_reverse_iterator backward_it(it);
-    if (it != phc_cubes_.end()) {
-        dis_points.emplace_back(create_dist_point(it));
-        forward_it++;
-    }
-    if (backward_it != phc_cubes_.rend()) {
-        backward_it++;
-    }
-
-    auto forward_reach_boundary = [&]() {
-        return forward_it == phc_cubes_.end() || forward_it->idx - cur_idx > max_search_idx_th;
-    };
-    auto backward_reach_boundary = [&]() {
-        return backward_it == phc_cubes_.rend() || cur_idx - backward_it->idx > max_search_idx_th;
-    };
-
-    while (!forward_reach_boundary() && !backward_reach_boundary()) {
-        if (forward_it->idx - cur_idx > cur_idx - backward_it->idx) {
-            dis_points.emplace_back(create_dist_point(forward_it));
-            forward_it++;
-        } else {
-            dis_points.emplace_back(create_dist_point(backward_it.base()));
-            backward_it++;
-        }
-        if (dis_points.size() > K) {
+    std::size_t forward_index = static_cast<std::size_t>(it - phc_cubes_.begin());
+    std::size_t backward_index = forward_index;
+    for (std::size_t local_candidate_count = 0; local_candidate_count < K; ++local_candidate_count) {
+        const bool has_forward =
+            forward_index < phc_cubes_.size() &&
+            index_difference(phc_cubes_[forward_index].idx, cur_idx) <= max_search_idx_diff;
+        const bool has_backward =
+            backward_index > 0 &&
+            index_difference(phc_cubes_[backward_index - 1].idx, cur_idx) <= max_search_idx_diff;
+        if (!has_forward && !has_backward) {
             break;
         }
-    }
 
-    if (forward_reach_boundary()) {
-        while (!backward_reach_boundary() && dis_points.size() < K) {
-            dis_points.emplace_back(create_dist_point(backward_it.base()));
-            backward_it++;
+        std::size_t candidate_index;
+        if (has_forward &&
+            (!has_backward || index_difference(phc_cubes_[forward_index].idx, cur_idx) <=
+                                  index_difference(phc_cubes_[backward_index - 1].idx, cur_idx))) {
+            candidate_index = forward_index++;
+        } else {
+            candidate_index = --backward_index;
         }
-    }
 
-    if (backward_reach_boundary()) {
-        while (!forward_reach_boundary() && dis_points.size() < K) {
-            dis_points.emplace_back(create_dist_point(forward_it));
-            forward_it++;
-        }
+        const double distance_sq = distance2(phc_cubes_[candidate_index].GetPoint(), cur_pt);
+        candidates.Insert(DistPoint(distance_sq, this, static_cast<int>(candidate_index)));
     }
-
-    return dis_points.size();
 }
 
 template <typename PointT, int dim>
 uint32_t IVoxNodePhc<PointT, dim>::CalculatePhcIndex(const PointT& pt) const {
     Eigen::Matrix<float, dim, 1> eposf = (pt.getVector3fMap() - min_cube_) * phc_side_length_inv_;
     Eigen::Matrix<int, dim, 1> eposi = eposf.template cast<int>();
+    const int max_coordinate = (1 << phc_order_) - 1;
     for (int i = 0; i < dim; ++i) {
         if (eposi(i, 0) < 0) {
             eposi(i, 0) = 0;
         }
-        if (eposi(i, 0) > std::pow(2, phc_order_)) {
-            eposi(i, 0) = std::pow(2, phc_order_) - 1;
+        if (eposi(i, 0) > max_coordinate) {
+            eposi(i, 0) = max_coordinate;
         }
     }
-    std::array<uint8_t, 3> apos{eposi(0), eposi(1), eposi(2)};
+    std::array<uint8_t, 3> apos{static_cast<uint8_t>(eposi(0)), static_cast<uint8_t>(eposi(1)),
+                                static_cast<uint8_t>(eposi(2))};
     std::array<uint8_t, 3> tmp = hilbert::v2::PositionToIndex(apos);
 
     uint32_t idx = (uint32_t(tmp[0]) << 16) + (uint32_t(tmp[1]) << 8) + (uint32_t(tmp[2]));

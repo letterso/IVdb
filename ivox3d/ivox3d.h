@@ -5,6 +5,9 @@
 #ifndef FASTER_LIO_IVOX3D_H
 #define FASTER_LIO_IVOX3D_H
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <execution>
 #include <list>
 #include <thread>
@@ -72,8 +75,61 @@ struct IVoxNodeTypeTraits<IVoxNodeType::PHC, PointT, dim> {
     using NodeType = IVoxNodePhc<PointT, dim>;
 };
 
-template <int dim = 3, IVoxNodeType node_type = IVoxNodeType::DEFAULT, typename PointType = pcl::PointXYZ>
+namespace ivox_detail {
+
+template <typename DistPoint, std::size_t K>
+class NearestKBuffer {
+   public:
+    static_assert(K > 0, "NearestKBuffer capacity must be positive");
+
+    void Insert(DistPoint candidate) {
+        if (size_ < K) {
+            points_[size_] = candidate;
+            if (size_ == 0 || points_[worst_index_].dist < candidate.dist) {
+                worst_index_ = size_;
+            }
+            ++size_;
+            return;
+        }
+
+        if (candidate.dist >= points_[worst_index_].dist) {
+            return;
+        }
+
+        points_[worst_index_] = candidate;
+        worst_index_ = 0;
+        for (std::size_t index = 1; index < size_; ++index) {
+            if (points_[worst_index_].dist < points_[index].dist) {
+                worst_index_ = index;
+            }
+        }
+    }
+
+    std::size_t Size() const { return size_; }
+
+    template <typename PointVector>
+    void CopySortedTo(PointVector& output) {
+        std::sort(points_.begin(), points_.begin() + size_,
+                  [](const DistPoint& lhs, const DistPoint& rhs) { return lhs.dist < rhs.dist; });
+        output.reserve(size_);
+        for (std::size_t index = 0; index < size_; ++index) {
+            output.emplace_back(points_[index].Get());
+        }
+    }
+
+   private:
+    std::array<DistPoint, K> points_;
+    std::size_t size_ = 0;
+    std::size_t worst_index_ = 0;
+};
+
+}  // namespace ivox_detail
+
+template <int dim = 3, IVoxNodeType node_type = IVoxNodeType::DEFAULT, typename PointType = pcl::PointXYZ,
+          std::size_t K = 5>
 class IVox {
+    static_assert(K > 0, "IVox nearest-neighbor count must be positive");
+
    public:
     using KeyType = Eigen::Matrix<int, dim, 1>;
     using PtType = Eigen::Matrix<float, dim, 1>;
@@ -114,7 +170,7 @@ class IVox {
     bool GetClosestPoint(const PointType& pt, PointType& closest_pt);
 
     /// get nn with condition
-    bool GetClosestPoint(const PointType& pt, PointVector& closest_pt, int max_num = 5, double max_range = 5.0);
+    bool GetClosestPoint(const PointType& pt, PointVector& closest_pt, double max_range = 5.0);
 
     /// get nn in cloud
     bool GetClosestPoint(const PointVector& cloud, PointVector& closest_cloud);
@@ -142,8 +198,8 @@ class IVox {
     std::vector<KeyType> nearby_grids_;                    // nearbys
 };
 
-template <int dim, IVoxNodeType node_type, typename PointType>
-bool IVox<dim, node_type, PointType>::GetClosestPoint(const PointType& pt, PointType& closest_pt) {
+template <int dim, IVoxNodeType node_type, typename PointType, std::size_t K>
+bool IVox<dim, node_type, PointType, K>::GetClosestPoint(const PointType& pt, PointType& closest_pt) {
     std::vector<DistPoint> candidates;
     auto key = Pos2Grid(ToEigen<float, dim>(pt));
     std::for_each(nearby_grids_.begin(), nearby_grids_.end(), [&key, &candidates, &pt, this](const KeyType& delta) {
@@ -167,88 +223,37 @@ bool IVox<dim, node_type, PointType>::GetClosestPoint(const PointType& pt, Point
     return true;
 }
 
-template <int dim, IVoxNodeType node_type, typename PointType>
-bool IVox<dim, node_type, PointType>::GetClosestPoint(const PointType& pt, PointVector& closest_pt, int max_num,
-                                                      double max_range) {
+template <int dim, IVoxNodeType node_type, typename PointType, std::size_t K>
+bool IVox<dim, node_type, PointType, K>::GetClosestPoint(const PointType& pt, PointVector& closest_pt,
+                                                         double max_range) {
     closest_pt.clear();
-    std::vector<DistPoint> candidates;
-    candidates.reserve(max_num * nearby_grids_.size());
+    ivox_detail::NearestKBuffer<DistPoint, K> candidates;
 
     auto key = Pos2Grid(ToEigen<float, dim>(pt));
-
-// #define INNER_TIMER
-#ifdef INNER_TIMER
-    static std::unordered_map<std::string, std::vector<int64_t>> stats;
-    if (stats.empty()) {
-        stats["knn"] = std::vector<int64_t>();
-        stats["nth"] = std::vector<int64_t>();
-    }
-#endif
 
     for (const KeyType& delta : nearby_grids_) {
         auto dkey = key + delta;
         auto iter = grids_map_.find(dkey);
         if (iter != grids_map_.end()) {
-#ifdef INNER_TIMER
-            auto t1 = std::chrono::high_resolution_clock::now();
-#endif
-            auto tmp = iter->second->second.KNNPointByCondition(candidates, pt, max_num, max_range);
-#ifdef INNER_TIMER
-            auto t2 = std::chrono::high_resolution_clock::now();
-            auto knn = std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count();
-            stats["knn"].emplace_back(knn);
-#endif
+            iter->second->second.template KNNPointByCondition<K>(candidates, pt, max_range);
         }
     }
 
-    if (candidates.empty()) {
+    if (candidates.Size() == 0) {
         return false;
     }
 
-#ifdef INNER_TIMER
-    auto t1 = std::chrono::high_resolution_clock::now();
-#endif
-
-    if (candidates.size() <= max_num) {
-    } else {
-        std::nth_element(candidates.begin(), candidates.begin() + max_num - 1, candidates.end());
-        candidates.resize(max_num);
-    }
-    std::nth_element(candidates.begin(), candidates.begin(), candidates.end());
-
-#ifdef INNER_TIMER
-    auto t2 = std::chrono::high_resolution_clock::now();
-    auto nth = std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count();
-    stats["nth"].emplace_back(nth);
-
-    constexpr int STAT_PERIOD = 100000;
-    if (!stats["nth"].empty() && stats["nth"].size() % STAT_PERIOD == 0) {
-        for (auto& it : stats) {
-            const std::string& key = it.first;
-            std::vector<int64_t>& stat = it.second;
-            int64_t sum_ = std::accumulate(stat.begin(), stat.end(), 0);
-            int64_t num_ = stat.size();
-            stat.clear();
-            std::cout << "inner_" << key << "(ns): sum=" << sum_ << " num=" << num_ << " ave=" << 1.0 * sum_ / num_
-                      << " ave*n=" << 1.0 * sum_ / STAT_PERIOD << std::endl;
-        }
-    }
-#endif
-
-    closest_pt.clear();
-    for (auto& it : candidates) {
-        closest_pt.emplace_back(it.Get());
-    }
-    return closest_pt.empty() == false;
+    candidates.CopySortedTo(closest_pt);
+    return true;
 }
 
-template <int dim, IVoxNodeType node_type, typename PointType>
-size_t IVox<dim, node_type, PointType>::NumValidGrids() const {
+template <int dim, IVoxNodeType node_type, typename PointType, std::size_t K>
+size_t IVox<dim, node_type, PointType, K>::NumValidGrids() const {
     return grids_map_.size();
 }
 
-template <int dim, IVoxNodeType node_type, typename PointType>
-void IVox<dim, node_type, PointType>::GenerateNearbyGrids() {
+template <int dim, IVoxNodeType node_type, typename PointType, std::size_t K>
+void IVox<dim, node_type, PointType, K>::GenerateNearbyGrids() {
     if (options_.nearby_type_ == NearbyType::CENTER) {
         nearby_grids_.emplace_back(KeyType::Zero());
     } else if (options_.nearby_type_ == NearbyType::NEARBY6) {
@@ -273,8 +278,8 @@ void IVox<dim, node_type, PointType>::GenerateNearbyGrids() {
     }
 }
 
-template <int dim, IVoxNodeType node_type, typename PointType>
-bool IVox<dim, node_type, PointType>::GetClosestPoint(const PointVector& cloud, PointVector& closest_cloud) {
+template <int dim, IVoxNodeType node_type, typename PointType, std::size_t K>
+bool IVox<dim, node_type, PointType, K>::GetClosestPoint(const PointVector& cloud, PointVector& closest_cloud) {
     std::vector<size_t> index(cloud.size());
     for (int i = 0; i < cloud.size(); ++i) {
         index[i] = i;
@@ -292,8 +297,8 @@ bool IVox<dim, node_type, PointType>::GetClosestPoint(const PointVector& cloud, 
     return true;
 }
 
-template <int dim, IVoxNodeType node_type, typename PointType>
-void IVox<dim, node_type, PointType>::AddPoints(const PointVector& points_to_add) {
+template <int dim, IVoxNodeType node_type, typename PointType, std::size_t K>
+void IVox<dim, node_type, PointType, K>::AddPoints(const PointVector& points_to_add) {
     std::for_each(std::execution::unseq, points_to_add.begin(), points_to_add.end(), [this](const auto& pt) {
         auto key = Pos2Grid(ToEigen<float, dim>(pt));
 
@@ -319,13 +324,13 @@ void IVox<dim, node_type, PointType>::AddPoints(const PointVector& points_to_add
     });
 }
 
-template <int dim, IVoxNodeType node_type, typename PointType>
-Eigen::Matrix<int, dim, 1> IVox<dim, node_type, PointType>::Pos2Grid(const IVox::PtType& pt) const {
+template <int dim, IVoxNodeType node_type, typename PointType, std::size_t K>
+Eigen::Matrix<int, dim, 1> IVox<dim, node_type, PointType, K>::Pos2Grid(const IVox::PtType& pt) const {
     return (pt * options_.inv_resolution_).array().round().template cast<int>();
 }
 
-template <int dim, IVoxNodeType node_type, typename PointType>
-std::vector<float> IVox<dim, node_type, PointType>::StatGridPoints() const {
+template <int dim, IVoxNodeType node_type, typename PointType, std::size_t K>
+std::vector<float> IVox<dim, node_type, PointType, K>::StatGridPoints() const {
     int num = grids_cache_.size(), valid_num = 0, max = 0, min = 100000000;
     int sum = 0, sum_square = 0;
     for (auto& it : grids_cache_) {
@@ -338,7 +343,8 @@ std::vector<float> IVox<dim, node_type, PointType>::StatGridPoints() const {
     }
     float ave = float(sum) / num;
     float stddev = num > 1 ? sqrt((float(sum_square) - num * ave * ave) / (num - 1)) : 0;
-    return std::vector<float>{valid_num, ave, max, min, stddev};
+    return std::vector<float>{static_cast<float>(valid_num), ave, static_cast<float>(max), static_cast<float>(min),
+                              stddev};
 }
 
 }  // namespace faster_lio
