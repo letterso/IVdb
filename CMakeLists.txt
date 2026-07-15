@@ -3,6 +3,7 @@ project(vox_comparison)
 
 set(CMAKE_CXX_STANDARD 17)
 
+include(CTest)
 include(cmake/static_check.cmake)
 
 # Find required packages
@@ -24,3 +25,18 @@ target_link_libraries(vox_comparison
 target_include_directories(vox_comparison PRIVATE
     ${PCL_INCLUDE_DIRS}
     ${EIGEN3_INCLUDE_DIR})
+
+if(BUILD_TESTING)
+    add_executable(ivdb_nearest_neighbor_test
+        ivdb/ivdb.cpp
+        tests/ivdb_nearest_neighbor_test.cpp)
+    target_link_libraries(ivdb_nearest_neighbor_test
+        TBB::tbb
+        ${PCL_LIBRARIES})
+    target_include_directories(ivdb_nearest_neighbor_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/3rdparty
+        ${PCL_INCLUDE_DIRS}
+        ${EIGEN3_INCLUDE_DIR})
+    add_test(NAME ivdb_nearest_neighbor_test COMMAND ivdb_nearest_neighbor_test)
+endif()

@@ -138,7 +138,8 @@ int main() {
     // Test Sparse Voxel Grid
     std::cout << "\n--- Testing Sparse Voxel Grid ---" << std::endl;
 
-    IVdb ivdb({ivdb_resolution, 10, ivdb_capacity, IVdb<>::NearbyType::NEARBY26});
+    IVdb<pcl::PointXYZ, 5> ivdb(
+        {ivdb_resolution, 10, ivdb_capacity, IVdb<>::NearbyType::NEARBY26});
 
     // Measure insertion time for Sparse Voxel Grid
     start_time = std::chrono::high_resolution_clock::now();
@@ -153,7 +154,7 @@ int main() {
     size_t found_count_sparse = 0;
     for (const auto& query_point : query_points) {
         AlignedPointVector closest_pts;
-        if (ivdb.GetClosestPoint(query_point, closest_pts, 5)) {
+        if (ivdb.GetClosestPoint(query_point, closest_pts)) {
             found_count_sparse++;
             // std::cout << "found_count_sparse: " << found_count_sparse
             //           << " query_point: "<<  "[ " << query_point.x << ", " << query_point.y << ", " << query_point.z << " ]" << std::endl;

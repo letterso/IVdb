@@ -1,6 +1,8 @@
 #ifndef IVDB_H
 #define IVDB_H
 
+#include <cstddef>
+#include <cstdint>
 #include <Eigen/Core>
 #include <vector>
 #include <list>
@@ -10,9 +12,11 @@
 
 #include "bonxai/bonxai.hpp"
 
-template <typename PointType = pcl::PointXYZ>
+template <typename PointType = pcl::PointXYZ, std::size_t K = 5>
 class IVdb
 {
+  static_assert(K > 0, "IVdb nearest-neighbor count must be positive");
+
 public:
   using VoxelBlock = std::vector<Eigen::Vector3d>;
   using PointVector = std::vector<PointType, Eigen::aligned_allocator<PointType>>;
@@ -54,7 +58,7 @@ public:
   bool Empty() const { return map_.activeCellsCount() == 0; }
   void AddPoints(const PointVector &points);
   std::vector<Eigen::Vector3d> Pointcloud() const;
-  bool GetClosestPoint(const PointType &point, PointVector &closest_points, size_t max_num = 5);
+  bool GetClosestPoint(const PointType &point, PointVector &closest_points);
 
 private:
   Options options_;
@@ -68,7 +72,9 @@ private:
   void UpdateLRU(const std::unordered_set<Bonxai::CoordT> &voxel_coords);
 };
 
-template class IVdb<pcl::PointXYZ>;
-template class IVdb<pcl::PointXYZINormal>;
+#include "ivdb_impl.hpp"
+
+extern template class IVdb<pcl::PointXYZ, 5>;
+extern template class IVdb<pcl::PointXYZINormal, 5>;
 
 #endif
